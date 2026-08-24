@@ -1,98 +1,77 @@
-<p align="center">
-  <a href="http://nestjs.com/" target="blank"><img src="https://nestjs.com/img/logo-small.svg" width="120" alt="Nest Logo" /></a>
-</p>
+# api-gateway
 
-[circleci-image]: https://img.shields.io/circleci/build/github/nestjs/nest/master?token=abc123def456
-[circleci-url]: https://circleci.com/gh/nestjs/nest
+The single entry point for the webshop frontend. It is one component of the stack orchestrated by [shop-infra](https://github.com/adaniel22/shop-infra).
 
-  <p align="center">A progressive <a href="http://nodejs.org" target="_blank">Node.js</a> framework for building efficient and scalable server-side applications.</p>
-    <p align="center">
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/v/@nestjs/core.svg" alt="NPM Version" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/l/@nestjs/core.svg" alt="Package License" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/dm/@nestjs/common.svg" alt="NPM Downloads" /></a>
-<a href="https://circleci.com/gh/nestjs/nest" target="_blank"><img src="https://img.shields.io/circleci/build/github/nestjs/nest/master" alt="CircleCI" /></a>
-<a href="https://discord.gg/G7Qnnhy" target="_blank"><img src="https://img.shields.io/badge/discord-online-brightgreen.svg" alt="Discord"/></a>
-<a href="https://opencollective.com/nest#backer" target="_blank"><img src="https://opencollective.com/nest/backers/badge.svg" alt="Backers on Open Collective" /></a>
-<a href="https://opencollective.com/nest#sponsor" target="_blank"><img src="https://opencollective.com/nest/sponsors/badge.svg" alt="Sponsors on Open Collective" /></a>
-  <a href="https://paypal.me/kamilmysliwiec" target="_blank"><img src="https://img.shields.io/badge/Donate-PayPal-ff3f59.svg" alt="Donate us"/></a>
-    <a href="https://opencollective.com/nest#sponsor"  target="_blank"><img src="https://img.shields.io/badge/Support%20us-Open%20Collective-41B883.svg" alt="Support us"></a>
-  <a href="https://twitter.com/nestframework" target="_blank"><img src="https://img.shields.io/twitter/follow/nestframework.svg?style=social&label=Follow" alt="Follow us on Twitter"></a>
-</p>
-  <!--[![Backers on Open Collective](https://opencollective.com/nest/backers/badge.svg)](https://opencollective.com/nest#backer)
-  [![Sponsors on Open Collective](https://opencollective.com/nest/sponsors/badge.svg)](https://opencollective.com/nest#sponsor)-->
+## Overview
 
-## Description
+The gateway has two responsibilities and **no database**:
 
-[Nest](https://github.com/nestjs/nest) framework TypeScript starter repository.
+1. **Reverse proxy.** It forwards requests to the right backend service by its Docker network hostname — `auth-service:3000`, `catalog-service:3001`, `order-service:3002` — so the frontend only ever talks to one origin.
+2. **JWT validation at the edge.** Protected routes are checked here before anything is forwarded, using the same `JWT_SECRET` as `auth-service`. A missing, malformed or expired token is rejected with a 401 at the gateway; the backend is never contacted.
 
-## Project setup
+CORS is enabled for the frontend origin only (`http://localhost:5173`).
+
+## Routing
+
+Two mechanisms are in play. `/api/auth` and `/api/products` are handled by `http-proxy-middleware` (`pathFilter` + `pathRewrite`), which streams the request through untouched. `/api/orders` is handled by a gateway controller that validates the token and then forwards the call with axios.
+
+| Route | Auth at gateway | Handling | Goes to |
+| --- | --- | --- | --- |
+| `GET /health` | public | gateway controller | — (returns `{ status: 'ok', service: 'api-gateway' }`) |
+| `/api/auth/*` | public | proxy (`^/api/auth` → `/auth`) | `AUTH_SERVICE_URL` — login, registration, refresh |
+| `/api/products/*` | public | proxy (`^/api/products` → `/products`) | `CATALOG_SERVICE_URL` — catalog browsing |
+| `GET /api/orders` | **JWT required** | controller → axios | `ORDER_SERVICE_URL` `GET /orders` |
+| `POST /api/orders` | **JWT required** | controller → axios | `ORDER_SERVICE_URL` `POST /orders` |
+
+Only these two order routes are exposed today — there is no `/api/orders/:id` at the gateway.
+
+The proxy rules use `pathFilter` rather than an Express mount path on purpose: a mount path is stripped by Express before the middleware runs, which would leave the `pathRewrite` patterns with nothing to match.
+
+### `/api/auth/profile`
+
+`AuthController` defines a JWT-guarded `GET /api/auth/profile` that forwards to `auth-service`. In practice the `/api/auth` proxy middleware matches first and the request is proxied straight through, so **the guard on that route never runs** and the gateway does not validate the token for it. The request is still rejected downstream — `auth-service` guards its own `GET /auth/profile` — so the caller sees a 401 either way, just enforced one hop later. The controller route is effectively dead code; either narrowing the proxy filter or deleting the route would make the intent explicit.
+
+## Security model — deliberate trade-offs
+
+**The gateway validates authenticity, not authorization.** The JWT strategy verifies the signature and expiry against `JWT_SECRET` and extracts `{ userId, email }`. It does not check *which* user may touch *which* resource: any authenticated user can currently read or create any order. Per-user authorization is a planned improvement, and it belongs in `order-service`, which owns the data.
+
+**The gateway is the security boundary.** The backend services are not individually protected — `catalog-service` and `order-service` have no guards of their own, and `auth-service` guards only its user routes. Anything that can reach the Docker network directly bypasses these checks entirely. That is acceptable while the services are only reachable through the gateway, but it means the services must not be exposed publicly as they stand.
+
+**`JWT_SECRET` must be identical** here and in `auth-service`. The gateway verifies tokens the auth service signed; a mismatch rejects every token.
+
+## Tech stack
+
+- NestJS 11 (TypeScript)
+- `http-proxy-middleware` for reverse proxying
+- Passport + `passport-jwt` for edge token validation
+- `@nestjs/axios` for the forwarded order calls
+- Docker (Node 24 Alpine) — no database
+
+## Running this service
+
+Normally you do not start this service on its own — it runs as part of the Docker Compose stack in [shop-infra](https://github.com/adaniel22/shop-infra), which starts the backend services and injects the environment variables. See that repo for the full setup. In the stack the gateway listens on port **8080**, and it is the only service the frontend needs.
+
+Configuration comes from environment variables; `.env.example` lists all of them:
+
+| Variable | Purpose |
+| --- | --- |
+| `PORT` | Listen port (defaults to 8080). |
+| `JWT_SECRET` | Token verification key — must match `auth-service`. |
+| `AUTH_SERVICE_URL` | e.g. `http://auth-service:3000` |
+| `CATALOG_SERVICE_URL` | e.g. `http://catalog-service:3001` |
+| `ORDER_SERVICE_URL` | e.g. `http://order-service:3002` |
+
+Copy `.env.example` to `.env` and fill in your own values — never commit real secrets.
+
+For local development against running backend services:
 
 ```bash
-$ npm install
+npm install
+npm run start:dev     # http://localhost:8080
 ```
 
-## Compile and run the project
+Tests:
 
 ```bash
-# development
-$ npm run start
-
-# watch mode
-$ npm run start:dev
-
-# production mode
-$ npm run start:prod
+npm test
 ```
-
-## Run tests
-
-```bash
-# unit tests
-$ npm run test
-
-# e2e tests
-$ npm run test:e2e
-
-# test coverage
-$ npm run test:cov
-```
-
-## Deployment
-
-When you're ready to deploy your NestJS application to production, there are some key steps you can take to ensure it runs as efficiently as possible. Check out the [deployment documentation](https://docs.nestjs.com/deployment) for more information.
-
-If you are looking for a cloud-based platform to deploy your NestJS application, check out [Mau](https://mau.nestjs.com), our official platform for deploying NestJS applications on AWS. Mau makes deployment straightforward and fast, requiring just a few simple steps:
-
-```bash
-$ npm install -g @nestjs/mau
-$ mau deploy
-```
-
-With Mau, you can deploy your application in just a few clicks, allowing you to focus on building features rather than managing infrastructure.
-
-## Resources
-
-Check out a few resources that may come in handy when working with NestJS:
-
-- Visit the [NestJS Documentation](https://docs.nestjs.com) to learn more about the framework.
-- For questions and support, please visit our [Discord channel](https://discord.gg/G7Qnnhy).
-- To dive deeper and get more hands-on experience, check out our official video [courses](https://courses.nestjs.com/).
-- Deploy your application to AWS with the help of [NestJS Mau](https://mau.nestjs.com) in just a few clicks.
-- Visualize your application graph and interact with the NestJS application in real-time using [NestJS Devtools](https://devtools.nestjs.com).
-- Need help with your project (part-time to full-time)? Check out our official [enterprise support](https://enterprise.nestjs.com).
-- To stay in the loop and get updates, follow us on [X](https://x.com/nestframework) and [LinkedIn](https://linkedin.com/company/nestjs).
-- Looking for a job, or have a job to offer? Check out our official [Jobs board](https://jobs.nestjs.com).
-
-## Support
-
-Nest is an MIT-licensed open source project. It can grow thanks to the sponsors and support by the amazing backers. If you'd like to join them, please [read more here](https://docs.nestjs.com/support).
-
-## Stay in touch
-
-- Author - [Kamil Myśliwiec](https://twitter.com/kammysliwiec)
-- Website - [https://nestjs.com](https://nestjs.com/)
-- Twitter - [@nestframework](https://twitter.com/nestframework)
-
-## License
-
-Nest is [MIT licensed](https://github.com/nestjs/nest/blob/master/LICENSE).
