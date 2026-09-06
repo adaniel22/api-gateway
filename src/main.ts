@@ -36,4 +36,4 @@ async function bootstrap() {
 
   await app.listen(config.get<string>('PORT') ?? 8080);
 }
-bootstrap();
+void bootstrap();
