@@ -21,7 +21,7 @@ async function bootstrap() {
       pathFilter: '/api/auth',
       target: authUrl,
       changeOrigin: true,
-      pathRewrite: { '^/api/auth': 'auth' },
+      pathRewrite: { '^/api/auth': '/auth' },
     }),
   );
 
