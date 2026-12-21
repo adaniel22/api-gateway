@@ -34,6 +34,19 @@ async function bootstrap() {
     }),
   );
 
+  // A termékűrlap és a szűrők törzsadatai (csak olvasható, nyilvános listák).
+  app.use(
+    createProxyMiddleware({
+      pathFilter: ['/api/categories', '/api/animal-types'],
+      target: catalogUrl,
+      changeOrigin: true,
+      pathRewrite: {
+        '^/api/categories': '/categories',
+        '^/api/animal-types': '/animal-types',
+      },
+    }),
+  );
+
   await app.listen(config.get<string>('PORT') ?? 8080);
 }
 void bootstrap();
