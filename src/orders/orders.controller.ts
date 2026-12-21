@@ -34,6 +34,12 @@ export class OrdersController {
     return this.forward(req, 'GET', '/orders');
   }
 
+  // Statikus útvonal: egy későbbi GET ':id' elé kell kerülnie.
+  @Get('my')
+  findMine(@Req() req: Request): Promise<unknown> {
+    return this.forward(req, 'GET', '/orders/my');
+  }
+
   @Post()
   create(@Req() req: Request, @Body() body: unknown): Promise<unknown> {
     return this.forward(req, 'POST', '/orders', body);
